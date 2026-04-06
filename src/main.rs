@@ -244,6 +244,8 @@ impl GsdAutopilot {
 
         if let PluginState::Watching = self.state {
             self.flash_status(&format!("→ Detected: {} — clearing...", &command));
+            self.play_sound("Ping");
+            self.send_os_notification("GSD Autopilot", &format!("Detected: {}", &command));
             // Set dedup immediately so re-detection on next tick is blocked
             self.last_command = Some(command.clone());
             self.last_command_tick = self.tick_count;
@@ -333,7 +335,45 @@ impl GsdAutopilot {
         if let Some(pane_id) = self.target_pane {
             self.flash_status(&format!("→ Sent: {}", command));
             write_chars_to_pane_id(&format!("{}\r", command), pane_id);
+            self.play_sound("Glass");
+            self.send_os_notification("GSD Autopilot", &format!("Sent: {}", command));
         }
+    }
+
+    // --- Audio & OS notifications ---
+
+    fn play_sound(&self, sound_name: &str) {
+        let mut context = BTreeMap::new();
+        context.insert("source".to_string(), "notification".to_string());
+
+        // macOS: afplay with system sounds
+        run_command(
+            &[
+                "afplay",
+                &format!("/System/Library/Sounds/{}.aiff", sound_name),
+            ],
+            context.clone(),
+        );
+
+        // Linux fallback: paplay (PulseAudio) — will silently fail on macOS
+        // Uncomment if needed:
+        // run_command(
+        //     &["paplay", &format!("/usr/share/sounds/freedesktop/stereo/complete.oga")],
+        //     context,
+        // );
+    }
+
+    fn send_os_notification(&self, title: &str, message: &str) {
+        let mut context = BTreeMap::new();
+        context.insert("source".to_string(), "notification".to_string());
+
+        // macOS notification via osascript
+        let script = format!(
+            "display notification \"{}\" with title \"{}\"",
+            message.replace('"', "\\\""),
+            title.replace('"', "\\\""),
+        );
+        run_command(&["osascript", "-e", &script], context);
     }
 }
 
