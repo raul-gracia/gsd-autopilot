@@ -40,6 +40,7 @@ struct GsdAutopilot {
     tick_count: u64,
     permissions_granted: bool,
     hidden: bool,
+    pending_toggle: bool, // queue toggle if received before permissions granted
     status_message: String,
     show_ticks_remaining: u64, // how many ticks to stay visible
 }
@@ -51,7 +52,7 @@ register_plugin!(GsdAutopilot);
 const POLL_INTERVAL_SECS: f64 = 2.0;
 const CLEAR_WAIT_TICKS: u64 = 2;
 const SEND_WAIT_TICKS: u64 = 1;
-const DEDUP_TICKS: u64 = 30; // ~60s — ignore same command for a full minute
+const DEDUP_TICKS: u64 = 1800; // ~1h — a phase can run for a long time before new output arrives
 const FLASH_TICKS: u64 = 2; // show status for ~4 seconds then hide
 
 // --- Plugin implementation ---
@@ -82,10 +83,15 @@ impl ZellijPlugin for GsdAutopilot {
             Event::PermissionRequestResult(status) => {
                 self.permissions_granted = status == PermissionStatus::Granted;
                 if self.permissions_granted {
-                    self.status_message = "Ready. Press Alt+g to toggle.".to_string();
-                    // Hide after a brief moment
-                    self.show_ticks_remaining = FLASH_TICKS;
-                    set_timeout(POLL_INTERVAL_SECS);
+                    // Replay queued toggle from first Alt+g press
+                    if self.pending_toggle {
+                        self.pending_toggle = false;
+                        self.toggle();
+                    } else {
+                        self.status_message = "Ready. Press Alt+g to toggle.".to_string();
+                        self.show_ticks_remaining = FLASH_TICKS;
+                        set_timeout(POLL_INTERVAL_SECS);
+                    }
                 } else {
                     self.status_message = "Permissions denied.".to_string();
                 }
@@ -137,9 +143,14 @@ impl ZellijPlugin for GsdAutopilot {
                 .as_ref()
                 .map_or(false, |p| p.contains("toggle"));
 
-        if is_toggle && self.permissions_granted {
-            self.toggle();
-            return true; // render to show updated status
+        if is_toggle {
+            if self.permissions_granted {
+                self.toggle();
+                return true;
+            } else {
+                // Queue toggle — will replay after permissions are granted
+                self.pending_toggle = true;
+            }
         }
         false
     }
@@ -235,7 +246,7 @@ impl GsdAutopilot {
         }
     }
 
-    fn handle_detected_command(&mut self, command: String) {
+    fn handle_detected_command(&mut self, command: String, viewport: Option<&[String]>) {
         if let Some(ref last) = self.last_command {
             if *last == command && self.tick_count - self.last_command_tick < DEDUP_TICKS {
                 return;
@@ -243,6 +254,7 @@ impl GsdAutopilot {
         }
 
         if let PluginState::Watching = self.state {
+            self.log_trigger(&command, viewport);
             self.flash_status(&format!("→ Detected: {} — clearing...", &command));
             self.play_sound("Ping");
             self.send_os_notification("GSD Autopilot", &format!("Detected: {}", &command));
@@ -257,6 +269,37 @@ impl GsdAutopilot {
         }
     }
 
+    fn log_trigger(&self, command: &str, viewport: Option<&[String]>) {
+        let mut content = String::new();
+        content.push_str(&format!(
+            "=== tick={} state=Watching command={} ===\n",
+            self.tick_count, command
+        ));
+        match viewport {
+            Some(lines) => {
+                let start = lines.len().saturating_sub(15);
+                content.push_str("viewport (last 15 lines):\n");
+                for line in &lines[start..] {
+                    content.push_str(line);
+                    content.push('\n');
+                }
+            }
+            None => {
+                content.push_str("source: file_detector (no viewport snapshot)\n");
+            }
+        }
+        content.push_str("---\n");
+
+        let escaped_content = content.replace('\'', "'\\''");
+        let script = format!(
+            "printf '%s' '{}' >> /tmp/gsd-autopilot.log",
+            escaped_content
+        );
+        let mut context = BTreeMap::new();
+        context.insert("source".to_string(), "logger".to_string());
+        run_command(&["sh", "-c", &script], context);
+    }
+
     // --- Detectors ---
 
     fn poll_screen_detector(&mut self) {
@@ -264,7 +307,7 @@ impl GsdAutopilot {
             match get_pane_scrollback(pane_id, false) {
                 Ok(contents) => {
                     if let Some(cmd) = detect_screen_handoff(&contents.viewport) {
-                        self.handle_detected_command(cmd);
+                        self.handle_detected_command(cmd, Some(&contents.viewport));
                     }
                 }
                 Err(_) => {}
@@ -288,7 +331,7 @@ impl GsdAutopilot {
 
     fn on_file_detector_result(&mut self, stdout: &[u8]) {
         if let Some(command) = detect_file_handoff(stdout) {
-            self.handle_detected_command(command);
+            self.handle_detected_command(command, None);
         }
     }
 
@@ -379,17 +422,64 @@ impl GsdAutopilot {
 
 // --- Detection functions ---
 
+fn is_handoff_marker(line: &str) -> bool {
+    // Markers GSD workflows print before a /gsd-* command to signal "do this next":
+    //   "Next Up"         — standard handoff
+    //   "Next steps"      — bulleted list of upcoming commands
+    //   "Run this first"  — prerequisite gate (e.g., UI-SPEC required before planning)
+    //
+    // Strict match rules:
+    //   1. Strip leading decorations (whitespace, bullets, arrows, box chars)
+    //   2. The marker must be the START of the remaining content
+    //   3. After the marker, only end-of-line or a colon is allowed
+    //
+    // This rejects prose mentions like "Next steps for debugging..." while
+    // still matching "Next Up: /gsd-foo", "Run this first:", and bare headers.
+    let stripped = line.trim().trim_start_matches(|c: char| {
+        c.is_whitespace()
+            || c == '▶'
+            || c == '►'
+            || c == '•'
+            || c == '-'
+            || c == '*'
+            || c == '│'
+    });
+
+    let markers = ["Next Up", "Next steps", "Run this first"];
+    for marker in &markers {
+        if let Some(after) = stripped.strip_prefix(marker) {
+            if after.is_empty() || after.starts_with(':') {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn detect_screen_handoff(viewport: &[String]) -> Option<String> {
     let start = viewport.len().saturating_sub(30);
     let search_lines = &viewport[start..];
-    let mut found_next_up = false;
 
-    for line in search_lines {
-        if line.contains("Next Up") || line.contains("▶") {
-            found_next_up = true;
+    // Find the LAST (most recent) handoff marker. Scrollback can contain stale
+    // markers from earlier phases; we must always act on the newest one, otherwise
+    // the plugin sends an old command and then the new one, queueing them in
+    // Claude Code's input buffer.
+    let mut marker_idx: Option<usize> = None;
+    for (i, line) in search_lines.iter().enumerate() {
+        if is_handoff_marker(line) {
+            marker_idx = Some(i);
         }
-        if found_next_up {
-            if let Some(cmd) = extract_gsd_command(line) {
+    }
+
+    let idx = marker_idx?;
+    // Scan the marker line + a small window after it. GSD workflows print the
+    // command on the same line or within a few lines. The 8-line window covers
+    // "Run this first:\n\n  /gsd-ui-phase 7" layouts with blank separators,
+    // while still stopping before the "Then re-run: ..." secondary command.
+    let end = (idx + 8).min(search_lines.len());
+    for line in &search_lines[idx..end] {
+        if let Some(cmd) = extract_gsd_command(line) {
+            if is_autopilot_eligible(&cmd) {
                 return Some(cmd);
             }
         }
@@ -397,32 +487,61 @@ fn detect_screen_handoff(viewport: &[String]) -> Option<String> {
     None
 }
 
-fn extract_gsd_command(line: &str) -> Option<String> {
-    let commands = [
-        "/gsd-execute-phase",
-        "/gsd-plan-phase",
+fn is_autopilot_eligible(cmd: &str) -> bool {
+    // Only phase-progression commands are safe to auto-run. Informational or
+    // meta commands (/gsd-progress, /gsd-help, /gsd-stats, /gsd-intel, ...)
+    // often appear first in a "Next Up" bullet list but should NOT be sent by
+    // the autopilot — the real workflow step comes after them.
+    const ELIGIBLE: &[&str] = &[
         "/gsd-discuss-phase",
         "/gsd-research-phase",
+        "/gsd-plan-phase",
+        "/gsd-ui-phase",
+        "/gsd-execute-phase",
         "/gsd-verify-work",
-        "/gsd-complete-milestone",
+        "/gsd-secure-phase",
+        "/gsd-code-review",
         "/gsd-next",
+        "/gsd-complete-milestone",
     ];
+    let cmd_part = cmd.split_whitespace().next().unwrap_or(cmd);
+    ELIGIBLE.iter().any(|e| cmd_part == *e)
+}
 
-    for prefix in &commands {
-        if let Some(pos) = line.find(prefix) {
-            let rest = &line[pos..];
-            let cmd = rest
-                .trim_start_matches('`')
-                .trim_end_matches('`')
-                .trim();
-            let parts: Vec<&str> = cmd.splitn(3, ' ').collect();
-            return match parts.len() {
-                1 => Some(parts[0].to_string()),
-                _ => Some(format!("{} {}", parts[0], parts[1])),
-            };
-        }
+fn extract_gsd_command(line: &str) -> Option<String> {
+    let pos = line.find("/gsd-")?;
+    let rest = line[pos..].trim_start_matches('`');
+
+    // Command token: everything up to whitespace or backtick.
+    let cmd_end = rest
+        .find(|c: char| c.is_whitespace() || c == '`')
+        .unwrap_or(rest.len());
+    let command = &rest[..cmd_end];
+
+    // Reject "/gsd-" with no suffix or a non-alphabetic suffix (e.g., "/gsd-.")
+    if command.len() <= 5
+        || !command
+            .as_bytes()
+            .get(5)
+            .map_or(false, |b| b.is_ascii_alphabetic())
+    {
+        return None;
     }
-    None
+
+    // Optional phase-number argument. GSD uses plain numbers (2) and decimals
+    // for inserted phases (72.1). If the next token doesn't start with a digit,
+    // return the bare command (e.g., /gsd-next, /gsd-complete-milestone).
+    let after_cmd = rest[cmd_end..].trim_start();
+    let arg_end = after_cmd
+        .find(|c: char| c.is_whitespace() || c == '`')
+        .unwrap_or(after_cmd.len());
+    let arg = after_cmd[..arg_end].trim_end_matches(|c: char| !c.is_ascii_alphanumeric());
+
+    if !arg.is_empty() && arg.chars().next().map_or(false, |c| c.is_ascii_digit()) {
+        Some(format!("{} {}", command, arg))
+    } else {
+        Some(command.to_string())
+    }
 }
 
 fn detect_file_handoff(stdout: &[u8]) -> Option<String> {
@@ -431,7 +550,7 @@ fn detect_file_handoff(stdout: &[u8]) -> Option<String> {
         return None;
     }
     let next = json.get("next_action")?.as_str()?;
-    if next.starts_with("/gsd-") {
+    if next.starts_with("/gsd-") && is_autopilot_eligible(next) {
         Some(next.to_string())
     } else {
         None
